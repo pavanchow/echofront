@@ -3,7 +3,8 @@
 //! It is built from the standard library only. The whole engine runs over an
 //! injected [`Clock`](clock::Clock) and talks to backends only through the
 //! [`Upstream`](upstream::Upstream) trait, so every timing and failure behavior
-//! is deterministic and testable without real sockets.
+//! is deterministic and testable without real sockets. The [`serve`] module is
+//! the one place that opens real sockets, and it reuses this exact engine.
 //!
 //! The moving parts:
 //!
@@ -18,6 +19,8 @@
 //! - [`retry`]: a retry budget that caps retry amplification.
 //! - [`proxy`]: the orchestrator that routes, selects, sends, retries and fails
 //!   over.
+//! - [`serve`]: the real TCP reverse proxy. It drives the same core machinery
+//!   against real sockets, on the wall clock through the injected clock trait.
 //!
 //! The core invariant is that the proxy never selects an unhealthy upstream, an
 //! ejected outlier, or one whose circuit is open.
@@ -37,6 +40,7 @@ pub mod proxy;
 pub mod retry;
 pub mod rng;
 pub mod router;
+pub mod serve;
 pub mod upstream;
 
 pub use breaker::{BreakerConfig, BreakerState, CircuitBreaker};
@@ -49,4 +53,8 @@ pub use proxy::{HandleResult, Proxy, ProxyError};
 pub use retry::{RetryBudget, RetryConfig};
 pub use rng::Rng;
 pub use router::{Route, Router};
+pub use serve::{
+    parse_config, serve_main, CounterSnapshot, Limits, LoadError, PoolConfig, ProxyCounters,
+    ServeConfig, ServeEngine, ServeProxy, TcpUpstream, TimeoutConfig, UpstreamConfig,
+};
 pub use upstream::{MockUpstream, Step, Upstream, UpstreamError, UpstreamReply};
