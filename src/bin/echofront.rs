@@ -1,7 +1,9 @@
 //! Echofront CLI. Runs a scripted, fully deterministic scenario over a manual
-//! clock and prints routing decisions, health, and circuit breaker state. No real
-//! sockets are involved. Use `demo` for the guided walkthrough or `spread` for a
-//! load balancing distribution report.
+//! clock and prints routing decisions, health, and circuit breaker state. Use
+//! `demo` for the guided walkthrough or `spread` for a load balancing
+//! distribution report. The `serve` mode is the real TCP reverse proxy: it
+//! binds a listener and drives the same deterministic core against real
+//! upstreams on the wall clock.
 
 use std::rc::Rc;
 
@@ -12,6 +14,7 @@ use echofront::pool::{Backend, HealthConfig, Pool, Strategy};
 use echofront::proxy::Proxy;
 use echofront::retry::RetryConfig;
 use echofront::router::{Route, Router};
+use echofront::serve;
 use echofront::upstream::{MockUpstream, Step, UpstreamError};
 
 fn main() {
@@ -25,6 +28,7 @@ fn main() {
                 .unwrap_or(Strategy::Weighted);
             spread(strat);
         }
+        "serve" => serve_cli(),
         "help" | "-h" | "--help" => usage(),
         other => {
             eprintln!("unknown mode: {other}\n");
@@ -34,9 +38,51 @@ fn main() {
 }
 
 fn usage() {
-    println!("echofront <demo|spread [strategy]|help>");
+    println!("echofront <demo|spread [strategy]|serve|help>");
     println!("  demo               resilience walkthrough: LB spread, ejection, breaker, failover, recovery");
     println!("  spread <strategy>  distribution report for round-robin|weighted|least-conn|sticky");
+    println!("  serve              real TCP reverse proxy on the wall clock");
+    println!("    --config <file>  serve config with pools, upstreams, strategies, policies");
+    println!("    --bind <addr>    listener address, default 127.0.0.1:8080");
+}
+
+/// `echofront serve --config <file> [--bind 127.0.0.1:8080]`
+fn serve_cli() {
+    let mut config_path: Option<String> = None;
+    let mut bind = "127.0.0.1:8080".to_string();
+    let mut args = std::env::args().skip(2);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--config" => {
+                config_path = args.next();
+                if config_path.is_none() {
+                    eprintln!("serve: --config needs a file path");
+                    std::process::exit(2);
+                }
+            }
+            "--bind" => match args.next() {
+                Some(value) => bind = value,
+                None => {
+                    eprintln!("serve: --bind needs an address like 127.0.0.1:8080");
+                    std::process::exit(2);
+                }
+            },
+            "--help" | "-h" => {
+                usage();
+                return;
+            }
+            other => {
+                eprintln!("serve: unknown flag {other}");
+                std::process::exit(2);
+            }
+        }
+    }
+    let Some(path) = config_path else {
+        eprintln!("serve: --config <file> is required");
+        std::process::exit(2);
+    };
+    let code = serve::serve_main(&path, &bind);
+    std::process::exit(code);
 }
 
 fn health_cfg() -> HealthConfig {
