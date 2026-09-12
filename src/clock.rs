@@ -1,8 +1,15 @@
 //! Injected clock. All timing in the engine flows through this trait so tests
 //! run on a manually advanced logical timeline and are fully deterministic.
+//!
+//! This trait is also the bridge between the deterministic core and the real
+//! TCP proxy in [`serve`]. The core only ever reads the time through `Clock`,
+//! so the same engine code runs on a `ManualClock` that tests drive by hand,
+//! or on a `SystemClock` that reads the wall clock in serve mode. The bridge is
+//! documented in DESIGN.md and in `serve`.
 
-use std::cell::Cell;
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// A source of the current time in milliseconds.
@@ -16,39 +23,46 @@ impl<C: Clock + ?Sized> Clock for Rc<C> {
     }
 }
 
+impl<C: Clock + ?Sized> Clock for Arc<C> {
+    fn now_millis(&self) -> u64 {
+        (**self).now_millis()
+    }
+}
+
 impl<C: Clock + ?Sized> Clock for &C {
     fn now_millis(&self) -> u64 {
         (**self).now_millis()
     }
 }
 
-/// A clock the test (or CLI scenario) drives by hand. Single threaded interior
-/// mutability is enough because the engine is single threaded.
+/// A clock the test (or CLI scenario) drives by hand. Backed by an atomic so a
+/// single shared instance can be advanced from the test while the threaded
+/// proxy reads it, keeping the deterministic timeline when sockets are real.
 pub struct ManualClock {
-    now: Cell<u64>,
+    now: AtomicU64,
 }
 
 impl ManualClock {
     pub fn new(start_millis: u64) -> Self {
         Self {
-            now: Cell::new(start_millis),
+            now: AtomicU64::new(start_millis),
         }
     }
 
     /// Move the timeline forward by `delta` milliseconds.
     pub fn advance(&self, delta: u64) {
-        self.now.set(self.now.get().saturating_add(delta));
+        self.now.fetch_add(delta, Ordering::Relaxed);
     }
 
     /// Jump the timeline to an absolute millisecond value.
     pub fn set(&self, millis: u64) {
-        self.now.set(millis);
+        self.now.store(millis, Ordering::Relaxed);
     }
 }
 
 impl Clock for ManualClock {
     fn now_millis(&self) -> u64 {
-        self.now.get()
+        self.now.load(Ordering::Relaxed)
     }
 }
 
