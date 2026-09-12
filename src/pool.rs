@@ -8,6 +8,7 @@ use crate::clock::Clock;
 use crate::ewma::{DistributionRow, EwmaConfig};
 use crate::hashring::ConsistentHashRing;
 use crate::upstream::{Upstream, UpstreamReply};
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Strategy {
@@ -71,9 +72,11 @@ impl Default for HealthConfig {
 pub struct Backend {
     pub name: String,
     pub weight: u32,
-    // The Send bound lets a pool run inside the threaded TCP proxy in `serve`
-    // while the deterministic engine keeps using scripted mocks unchanged.
-    upstream: Box<dyn Upstream + Send>,
+    // Arc so the threaded TCP proxy in `serve` can clone the handle, run the
+    // network exchange without holding the pool lock, and feed outcomes back
+    // through the record methods. The deterministic engine keeps using
+    // scripted mocks unchanged.
+    upstream: Arc<dyn Upstream + Send>,
     pub in_flight: u32,
     healthy: bool,
     probe_failures: u32,
@@ -98,7 +101,7 @@ impl Backend {
     pub fn new(
         name: impl Into<String>,
         weight: u32,
-        upstream: Box<dyn Upstream + Send>,
+        upstream: impl Upstream + Send + 'static,
         health: &HealthConfig,
         breaker_cfg: BreakerConfig,
     ) -> Self {
@@ -107,7 +110,7 @@ impl Backend {
             // Weight zero is meaningful: the node gets no traffic under the
             // weighted strategy. Other strategies ignore weight.
             weight,
-            upstream,
+            upstream: Arc::new(upstream),
             in_flight: 0,
             healthy: health.start_healthy,
             probe_failures: 0,
@@ -448,6 +451,14 @@ impl Pool {
         req: &crate::http::Request,
     ) -> Result<crate::upstream::RawExchange, crate::upstream::UpstreamError> {
         self.backends[idx].upstream.exchange(raw, req)
+    }
+
+    /// Clone the upstream handle for `idx`. The threaded proxy uses this to run
+    /// the network exchange without holding the pool lock, so concurrent
+    /// requests keep `in_flight` meaningful for the least connections strategy
+    /// and the half open trial cap.
+    pub fn upstream_handle(&self, idx: usize) -> Arc<dyn Upstream + Send> {
+        Arc::clone(&self.backends[idx].upstream)
     }
 
     /// Feed a successful outcome back into the backend health and circuit state.

@@ -30,6 +30,34 @@ impl fmt::Display for UpstreamError {
 
 impl std::error::Error for UpstreamError {}
 
+impl<T: Upstream + ?Sized> Upstream for Box<T> {
+    fn send(&self, req: &Request) -> UpstreamReply {
+        (**self).send(req)
+    }
+
+    fn exchange(&self, raw: &[u8], req: &Request) -> Result<RawExchange, UpstreamError> {
+        (**self).exchange(raw, req)
+    }
+
+    fn probe(&self) -> bool {
+        (**self).probe()
+    }
+}
+
+impl<T: Upstream + ?Sized> Upstream for std::sync::Arc<T> {
+    fn send(&self, req: &Request) -> UpstreamReply {
+        (**self).send(req)
+    }
+
+    fn exchange(&self, raw: &[u8], req: &Request) -> Result<RawExchange, UpstreamError> {
+        (**self).exchange(raw, req)
+    }
+
+    fn probe(&self) -> bool {
+        (**self).probe()
+    }
+}
+
 /// Result of one call to an upstream, carrying a simulated latency so callers
 /// can report and reason about it.
 #[derive(Clone, Debug)]
