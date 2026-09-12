@@ -71,7 +71,9 @@ impl Default for HealthConfig {
 pub struct Backend {
     pub name: String,
     pub weight: u32,
-    upstream: Box<dyn Upstream>,
+    // The Send bound lets a pool run inside the threaded TCP proxy in `serve`
+    // while the deterministic engine keeps using scripted mocks unchanged.
+    upstream: Box<dyn Upstream + Send>,
     pub in_flight: u32,
     healthy: bool,
     probe_failures: u32,
@@ -96,7 +98,7 @@ impl Backend {
     pub fn new(
         name: impl Into<String>,
         weight: u32,
-        upstream: Box<dyn Upstream>,
+        upstream: Box<dyn Upstream + Send>,
         health: &HealthConfig,
         breaker_cfg: BreakerConfig,
     ) -> Self {
@@ -429,6 +431,23 @@ impl Pool {
     /// health. The proxy owns that lifecycle via `begin`, `record_*`, and `end`.
     pub fn dispatch(&self, idx: usize, req: &crate::http::Request) -> UpstreamReply {
         self.backends[idx].upstream.send(req)
+    }
+
+    /// Raw byte exchange with a chosen backend, for the real wire proxy in
+    /// `serve`. Same lifecycle contract as `dispatch`: no state is touched, the
+    /// caller feeds outcomes back through `record_success_latency` and
+    /// `record_failure`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the upstream transport or server error.
+    pub fn dispatch_raw(
+        &self,
+        idx: usize,
+        raw: &[u8],
+        req: &crate::http::Request,
+    ) -> Result<crate::upstream::RawExchange, crate::upstream::UpstreamError> {
+        self.backends[idx].upstream.exchange(raw, req)
     }
 
     /// Feed a successful outcome back into the backend health and circuit state.

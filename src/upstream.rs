@@ -44,10 +44,44 @@ impl UpstreamReply {
     }
 }
 
+/// Result of one raw byte exchange with an upstream: the response bytes exactly
+/// as the upstream wrote them, the status code parsed from the status line, and
+/// the real latency of the exchange.
+#[derive(Clone, Debug)]
+pub struct RawExchange {
+    pub raw_response: Vec<u8>,
+    pub status: u16,
+    pub latency_ms: u64,
+}
+
 /// A backend the proxy can send a request to. Implementors decide how a request
 /// is answered. The health probe defaults to a HEAD style call.
 pub trait Upstream {
     fn send(&self, req: &Request) -> UpstreamReply;
+
+    /// Exchange raw request bytes for raw response bytes. `req` carries the
+    /// parsed view of `raw` for implementations that need structured access.
+    /// Adapters that speak a real wire protocol override this to forward the
+    /// bytes verbatim. The default falls back to [`Upstream::send`] with the
+    /// parsed request and serializes the parsed response, which keeps the
+    /// contract for scripted upstreams that never see the wire.
+    ///
+    /// # Errors
+    ///
+    /// Returns the transport or server error, mirroring the `send` failure
+    /// modes.
+    fn exchange(&self, raw: &[u8], req: &Request) -> Result<RawExchange, UpstreamError> {
+        let _ = raw;
+        let reply = self.send(req);
+        match reply.outcome {
+            Ok(resp) => Ok(RawExchange {
+                raw_response: resp.serialize(),
+                status: resp.status,
+                latency_ms: reply.latency_ms,
+            }),
+            Err(e) => Err(e),
+        }
+    }
 
     /// Active health probe. Returns true when the upstream is considered live.
     fn probe(&self) -> bool {

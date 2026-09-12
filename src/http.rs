@@ -89,6 +89,12 @@ impl Request {
         self
     }
 
+    #[must_use]
+    pub fn with_body(mut self, body: impl Into<Vec<u8>>) -> Self {
+        self.body = body.into();
+        self
+    }
+
     /// Case insensitive header lookup, first match wins.
     pub fn header(&self, name: &str) -> Option<&str> {
         self.headers
@@ -104,6 +110,32 @@ impl Request {
     /// The health probe request the active health checker sends.
     pub fn probe() -> Self {
         Request::new(Method::Head, "/healthz")
+    }
+
+    /// Serialize to wire bytes: request line, headers, blank line, body. This is
+    /// what a real upstream adapter writes to its socket.
+    pub fn serialize(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(64 + self.headers.len() * 16 + self.body.len());
+        out.extend_from_slice(self.method.as_str().as_bytes());
+        out.push(b' ');
+        out.extend_from_slice(self.path.as_bytes());
+        out.push(b' ');
+        out.extend_from_slice(self.version.as_bytes());
+        out.extend_from_slice(b"\r\n");
+        for (name, value) in &self.headers {
+            out.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(b": ");
+            out.extend_from_slice(value.as_bytes());
+            out.extend_from_slice(b"\r\n");
+        }
+        if self.header("content-length").is_none() && !self.body.is_empty() {
+            out.extend_from_slice(b"Content-Length: ");
+            out.extend_from_slice(self.body.len().to_string().as_bytes());
+            out.extend_from_slice(b"\r\n");
+        }
+        out.extend_from_slice(b"\r\n");
+        out.extend_from_slice(&self.body);
+        out
     }
 
     /// Parse a raw HTTP/1.1 request. Headers are split on the first colon and
@@ -178,6 +210,46 @@ impl Response {
         self
     }
 
+    #[must_use]
+    pub fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.headers.push((name.into(), value.into()));
+        self
+    }
+
+    /// Case insensitive header lookup, first match wins.
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+
+    /// Serialize to wire bytes: status line, headers, blank line, body. A
+    /// `Content-Length` header is added when the body is non empty and the
+    /// caller did not set one, so a relayed response frames correctly.
+    pub fn serialize(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(48 + self.headers.len() * 16 + self.body.len());
+        out.extend_from_slice(b"HTTP/1.1 ");
+        out.extend_from_slice(self.status.to_string().as_bytes());
+        out.push(b' ');
+        out.extend_from_slice(self.reason.as_bytes());
+        out.extend_from_slice(b"\r\n");
+        for (name, value) in &self.headers {
+            out.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(b": ");
+            out.extend_from_slice(value.as_bytes());
+            out.extend_from_slice(b"\r\n");
+        }
+        if self.header("content-length").is_none() && !self.body.is_empty() {
+            out.extend_from_slice(b"Content-Length: ");
+            out.extend_from_slice(self.body.len().to_string().as_bytes());
+            out.extend_from_slice(b"\r\n");
+        }
+        out.extend_from_slice(b"\r\n");
+        out.extend_from_slice(&self.body);
+        out
+    }
+
     pub fn is_success(&self) -> bool {
         (200..400).contains(&self.status)
     }
@@ -227,6 +299,22 @@ impl fmt::Display for ParseError {
 
 impl std::error::Error for ParseError {}
 
+/// Extract the status code from the start of a raw HTTP response. Returns None
+/// when the bytes do not open with a well formed `HTTP/x.y NNN` status line.
+/// Only the status line is inspected, so this is safe to call on a partial
+/// buffer as soon as one line is available.
+pub fn parse_response_status(raw: &[u8]) -> Option<u16> {
+    let line_end = raw.iter().position(|&b| b == b'\n')?;
+    let line = std::str::from_utf8(&raw[..line_end]).ok()?;
+    let line = line.trim_end_matches('\r');
+    let mut parts = line.split_whitespace();
+    let version = parts.next()?;
+    if !version.starts_with("HTTP/") {
+        return None;
+    }
+    parts.next()?.parse::<u16>().ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -274,5 +362,49 @@ mod tests {
         assert!(Response::new(200).is_success());
         assert!(!Response::new(500).is_success());
         assert!(Response::new(503).is_server_error());
+    }
+
+    #[test]
+    fn request_serializes_to_wire_bytes() {
+        let req = Request::new(Method::Post, "/submit?x=1")
+            .with_header("Host", "h")
+            .with_header("Content-Length", "5")
+            .with_body(b"hello".to_vec());
+        let raw = String::from_utf8(req.serialize()).unwrap();
+        assert_eq!(
+            raw,
+            "POST /submit?x=1 HTTP/1.1\r\nHost: h\r\nContent-Length: 5\r\n\r\nhello"
+        );
+        // Round trip: the parser reads back what the serializer wrote.
+        let parsed = Request::parse(&raw).unwrap();
+        assert_eq!(parsed.method, Method::Post);
+        assert_eq!(parsed.path, "/submit?x=1");
+        assert_eq!(parsed.body, b"hello");
+    }
+
+    #[test]
+    fn request_serialize_adds_content_length_when_missing() {
+        let req = Request::new(Method::Post, "/s").with_body(vec![b'x'; 7]);
+        let raw = String::from_utf8(req.serialize()).unwrap();
+        assert!(raw.contains("Content-Length: 7\r\n"), "raw: {raw}");
+    }
+
+    #[test]
+    fn response_serializes_with_status_and_body() {
+        let resp = Response::new(201)
+            .with_header("X-Node", "a")
+            .with_body(b"made".to_vec());
+        let raw = String::from_utf8(resp.serialize()).unwrap();
+        assert_eq!(raw, "HTTP/1.1 201 Created\r\nX-Node: a\r\nContent-Length: 4\r\n\r\nmade");
+    }
+
+    #[test]
+    fn parse_response_status_reads_status_line() {
+        let raw = b"HTTP/1.1 200 OK\r\nX: y\r\n\r\nbody";
+        assert_eq!(parse_response_status(raw), Some(200));
+        assert_eq!(parse_response_status(b"HTTP/1.0 503 Service Unavailable\r\n"), Some(503));
+        assert_eq!(parse_response_status(b"HTTP/1.1 4"), None);
+        assert_eq!(parse_response_status(b"GARBAGE\r\n"), None);
+        assert_eq!(parse_response_status(b""), None);
     }
 }
