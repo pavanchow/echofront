@@ -2,9 +2,10 @@
 //! only ever talks to an `Upstream`, so tests inject a scripted mock and no real
 //! sockets are involved anywhere in the test suite.
 
-use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::fmt;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::http::{Request, Response};
 
@@ -152,27 +153,29 @@ impl Step {
 
 /// A deterministic mock upstream. Responses come from a scripted queue, and once
 /// the queue is empty the `default` step repeats forever. Health probe results
-/// come from their own queue with their own default.
+/// come from their own queue with their own default. Interior state uses atomics
+/// and mutexes rather than cells, so the same mock can be boxed into the Send
+/// bound the pool requires, but the behavior is identical single threaded.
 pub struct MockUpstream {
     name: String,
-    script: RefCell<VecDeque<Step>>,
+    script: Mutex<VecDeque<Step>>,
     default: Step,
-    probes: RefCell<VecDeque<bool>>,
+    probes: Mutex<VecDeque<bool>>,
     probe_default: bool,
-    calls: Cell<u64>,
-    probe_calls: Cell<u64>,
+    calls: AtomicU64,
+    probe_calls: AtomicU64,
 }
 
 impl MockUpstream {
     pub fn new(name: impl Into<String>) -> Self {
         Self {
             name: name.into(),
-            script: RefCell::new(VecDeque::new()),
+            script: Mutex::new(VecDeque::new()),
             default: Step::ok(200),
-            probes: RefCell::new(VecDeque::new()),
+            probes: Mutex::new(VecDeque::new()),
             probe_default: true,
-            calls: Cell::new(0),
-            probe_calls: Cell::new(0),
+            calls: AtomicU64::new(0),
+            probe_calls: AtomicU64::new(0),
         }
     }
 
@@ -202,19 +205,19 @@ impl MockUpstream {
     }
 
     pub fn push(&self, step: Step) {
-        self.script.borrow_mut().push_back(step);
+        self.script.lock().unwrap().push_back(step);
     }
 
     pub fn push_many(&self, steps: impl IntoIterator<Item = Step>) {
-        self.script.borrow_mut().extend(steps);
+        self.script.lock().unwrap().extend(steps);
     }
 
     pub fn push_probe(&self, live: bool) {
-        self.probes.borrow_mut().push_back(live);
+        self.probes.lock().unwrap().push_back(live);
     }
 
     pub fn push_probes(&self, results: impl IntoIterator<Item = bool>) {
-        self.probes.borrow_mut().extend(results);
+        self.probes.lock().unwrap().extend(results);
     }
 
     pub fn name(&self) -> &str {
@@ -222,16 +225,17 @@ impl MockUpstream {
     }
 
     pub fn calls(&self) -> u64 {
-        self.calls.get()
+        self.calls.load(Ordering::Relaxed)
     }
 
     pub fn probe_calls(&self) -> u64 {
-        self.probe_calls.get()
+        self.probe_calls.load(Ordering::Relaxed)
     }
 
     fn next_step(&self) -> Step {
         self.script
-            .borrow_mut()
+            .lock()
+            .unwrap()
             .pop_front()
             .unwrap_or_else(|| self.default.clone())
     }
@@ -239,7 +243,7 @@ impl MockUpstream {
 
 impl Upstream for MockUpstream {
     fn send(&self, _req: &Request) -> UpstreamReply {
-        self.calls.set(self.calls.get() + 1);
+        self.calls.fetch_add(1, Ordering::Relaxed);
         let step = self.next_step();
         let outcome = match step.outcome {
             Ok(status) if status >= 500 => Err(UpstreamError::ServerError(status)),
@@ -253,11 +257,8 @@ impl Upstream for MockUpstream {
     }
 
     fn probe(&self) -> bool {
-        self.probe_calls.set(self.probe_calls.get() + 1);
-        self.probes
-            .borrow_mut()
-            .pop_front()
-            .unwrap_or(self.probe_default)
+        self.probe_calls.fetch_add(1, Ordering::Relaxed);
+        self.probes.lock().unwrap().pop_front().unwrap_or(self.probe_default)
     }
 }
 

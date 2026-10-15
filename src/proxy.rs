@@ -217,8 +217,12 @@ impl Proxy {
             let name = pool.backend(idx).name.clone();
             pool.end(idx);
 
+            // A 5xx is a failure, exactly as the live serve path (serve.rs)
+            // treats it: record it, fail over, and retry. Only a non-5xx
+            // response counts as success. This keeps the tested orchestrator
+            // and the live wire path in agreement.
             match reply.outcome {
-                Ok(resp) => {
+                Ok(resp) if !resp.is_server_error() => {
                     let latency = reply.latency_ms;
                     pool.record_success_latency(idx, now, latency);
                     attempts.push(Attempt {
@@ -236,19 +240,28 @@ impl Proxy {
                         attempts,
                     };
                 }
-                Err(e) => {
+                outcome => {
+                    let detail = match &outcome {
+                        Ok(resp) => format!("server error {}", resp.status),
+                        Err(e) => format!("{e}"),
+                    };
                     pool.record_failure(idx, now);
                     attempts.push(Attempt {
                         backend: idx,
                         backend_name: name,
                         ok: false,
-                        detail: format!("{e}"),
+                        detail,
                         latency_ms: reply.latency_ms,
                         is_retry,
                     });
                     tried.push(idx);
                     attempt_no += 1;
-                    if attempt_no > max_retries || !self.budget.try_retry() {
+                    // Non-idempotent methods are never re-sent: a retried POST
+                    // could double-apply. Gate before spending a budget token.
+                    if attempt_no > max_retries
+                        || !req.method.is_idempotent()
+                        || !self.budget.try_retry()
+                    {
                         return HandleResult {
                             service: Some(service),
                             selected: first_selected,
@@ -357,5 +370,70 @@ mod tests {
         for _ in 0..20 {
             assert_eq!(proxy.handle(&req).selected, first);
         }
+    }
+
+    /// An upstream that always returns a transport-Ok response with a fixed
+    /// status. Unlike `MockUpstream`, it does not fold a 5xx into a transport
+    /// error, so it exercises the orchestrator's own 5xx handling, the thing
+    /// that used to diverge from the live wire path.
+    struct FixedStatus {
+        status: u16,
+    }
+
+    impl crate::upstream::Upstream for FixedStatus {
+        fn send(&self, _req: &Request) -> crate::upstream::UpstreamReply {
+            crate::upstream::UpstreamReply {
+                outcome: Ok(Response::new(self.status)),
+                latency_ms: 1,
+            }
+        }
+    }
+
+    fn fixed_backend(name: &str, status: u16, health: &HealthConfig) -> Backend {
+        Backend::new(
+            name,
+            1,
+            FixedStatus { status },
+            health,
+            BreakerConfig::default(),
+        )
+    }
+
+    #[test]
+    fn five_xx_response_fails_over_like_live_path() {
+        // The live serve path treats a 5xx as a failure and retries; the tested
+        // orchestrator used to treat it as success. It must now fail over too.
+        let clock: Rc<dyn Clock> = Rc::new(ManualClock::new(0));
+        let health = HealthConfig::default();
+        let mut pool = Pool::new("svc", Strategy::RoundRobin, health);
+        pool.add_backend(fixed_backend("bad", 500, &health));
+        pool.add_backend(fixed_backend("good", 200, &health));
+        let mut proxy = proxy_with(pool, clock);
+
+        let res = proxy.handle(&Request::get("/").with_header("Host", "h"));
+        assert!(res.is_success(), "5xx must fail over, not count as success");
+        assert_eq!(res.status(), 200);
+        assert_eq!(res.attempts.len(), 2);
+        assert!(!res.attempts[0].ok);
+        assert!(res.attempts[1].ok);
+        assert_eq!(proxy.total_failovers(), 1);
+    }
+
+    #[test]
+    fn post_5xx_is_not_retried() {
+        // A non-idempotent POST must never be re-sent, even on a 5xx that an
+        // idempotent GET would fail over on.
+        let clock: Rc<dyn Clock> = Rc::new(ManualClock::new(0));
+        let health = HealthConfig::default();
+        let mut pool = Pool::new("svc", Strategy::RoundRobin, health);
+        pool.add_backend(fixed_backend("bad", 500, &health));
+        pool.add_backend(fixed_backend("good", 200, &health));
+        let mut proxy = proxy_with(pool, clock);
+
+        let res = proxy.handle(&Request::new(crate::http::Method::Post, "/").with_header("Host", "h"));
+        assert!(!res.is_success(), "a non-idempotent POST must not be retried");
+        assert_eq!(res.attempts.len(), 1);
+        assert!(!res.attempts[0].ok);
+        assert_eq!(proxy.total_failovers(), 0);
     }
 }

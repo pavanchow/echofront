@@ -59,8 +59,13 @@ pub struct TimeoutConfig {
     pub connect_ms: u64,
     /// Upstream read and write timeout.
     pub io_ms: u64,
-    /// Client read and write timeout.
+    /// Client per-read and per-write timeout.
     pub client_ms: u64,
+    /// Whole-request deadline: the maximum wall time allowed to read a complete
+    /// client request (head plus body). A per-read timeout alone does not bound
+    /// a slowloris client that dribbles one byte inside every read window; this
+    /// does. Measured on the injected clock so it is testable.
+    pub request_ms: u64,
 }
 
 impl Default for TimeoutConfig {
@@ -69,6 +74,7 @@ impl Default for TimeoutConfig {
             connect_ms: 2_000,
             io_ms: 5_000,
             client_ms: 10_000,
+            request_ms: 30_000,
         }
     }
 }
@@ -79,6 +85,10 @@ impl Default for TimeoutConfig {
 pub struct Limits {
     pub head_bytes: usize,
     pub body_bytes: usize,
+    /// Maximum number of client connections handled concurrently. Beyond this
+    /// the proxy applies backpressure instead of spawning an unbounded thread
+    /// per connection; excess connections are rejected with 503.
+    pub max_connections: usize,
 }
 
 impl Default for Limits {
@@ -86,6 +96,7 @@ impl Default for Limits {
         Self {
             head_bytes: 64 * 1024,
             body_bytes: 1024 * 1024,
+            max_connections: 1024,
         }
     }
 }
@@ -321,6 +332,7 @@ pub fn parse_config(text: &str) -> Result<ServeConfig, ConfigError> {
                         "connect-ms" => timeouts.connect_ms = *value,
                         "io-ms" => timeouts.io_ms = *value,
                         "client-ms" => timeouts.client_ms = *value,
+                        "request-ms" => timeouts.request_ms = *value,
                         _ => return Err(err(format!("unknown timeouts key {key}").as_str())),
                     }
                 }
@@ -331,6 +343,7 @@ pub fn parse_config(text: &str) -> Result<ServeConfig, ConfigError> {
                     match key.as_str() {
                         "head-bytes" => limits.head_bytes = usize::try_from(*value).unwrap_or(usize::MAX),
                         "body-bytes" => limits.body_bytes = usize::try_from(*value).unwrap_or(usize::MAX),
+                        "max-connections" => limits.max_connections = usize::try_from(*value).unwrap_or(usize::MAX),
                         _ => return Err(err(format!("unknown limits key {key}").as_str())),
                     }
                 }
@@ -568,6 +581,8 @@ pub struct ProxyCounters {
     pub bad_requests: AtomicU64,
     pub retries: AtomicU64,
     pub errors_5xx: AtomicU64,
+    /// Connections rejected because the concurrency cap was already reached.
+    pub rejected_overload: AtomicU64,
 }
 
 /// A point in time copy of the counters.
@@ -581,6 +596,7 @@ pub struct CounterSnapshot {
     pub bad_requests: u64,
     pub retries: u64,
     pub errors_5xx: u64,
+    pub rejected_overload: u64,
 }
 
 impl ProxyCounters {
@@ -595,7 +611,60 @@ impl ProxyCounters {
             bad_requests: g(&self.bad_requests),
             retries: g(&self.retries),
             errors_5xx: g(&self.errors_5xx),
+            rejected_overload: g(&self.rejected_overload),
         }
+    }
+}
+
+/// A counting semaphore that bounds how many client connections are handled at
+/// once. Backpressure: `try_acquire` hands out at most `cap` permits and returns
+/// `None` once they are all out; the permit returns to the pool on drop, however
+/// the worker exits. Std-only, no external runtime.
+struct ConnLimiter {
+    available: Mutex<usize>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    cap: usize,
+}
+
+impl ConnLimiter {
+    fn new(cap: usize) -> Arc<Self> {
+        Arc::new(Self {
+            available: Mutex::new(cap),
+            cap: cap.max(1),
+        })
+    }
+
+    fn try_acquire(self: &Arc<Self>) -> Option<ConnPermit> {
+        let mut avail = self.available.lock().unwrap_or_else(PoisonError::into_inner);
+        if *avail == 0 {
+            return None;
+        }
+        *avail -= 1;
+        Some(ConnPermit {
+            limiter: Arc::clone(self),
+        })
+    }
+
+    #[cfg(test)]
+    fn in_use(&self) -> usize {
+        let avail = *self.available.lock().unwrap_or_else(PoisonError::into_inner);
+        self.cap - avail
+    }
+}
+
+/// Holds one connection permit, returning it to the [`ConnLimiter`] on drop.
+struct ConnPermit {
+    limiter: Arc<ConnLimiter>,
+}
+
+impl Drop for ConnPermit {
+    fn drop(&mut self) {
+        let mut avail = self
+            .limiter
+            .available
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *avail += 1;
     }
 }
 
@@ -625,33 +694,225 @@ enum ClientReadError {
     Malformed,
     /// The head or body exceeded the configured limits.
     TooLarge,
-    /// The client vanished or the read timed out.
+    /// The whole-request deadline elapsed before a complete request arrived.
+    Timeout,
+    /// The client vanished or a socket read errored.
     Io,
 }
 
 impl ClientReadError {
-    /// Whether the client should still be told 400 before the close.
+    /// Whether the client should still be told a status before the close.
     fn respond(&self) -> bool {
-        matches!(self, Self::Malformed | Self::TooLarge)
+        matches!(self, Self::Malformed | Self::TooLarge | Self::Timeout)
+    }
+
+    /// The status line to send when `respond()` is true.
+    fn status(&self) -> u16 {
+        match self {
+            Self::Timeout => 408,
+            _ => 400,
+        }
     }
 }
 
-/// Read one framed request off the client socket: the head through the blank
-/// line, then exactly content length body bytes when a content length header is
-/// present. `Ok(None)` means the client closed without sending anything.
-fn read_client_request(stream: &mut impl Read, limits: &Limits) -> Result<Option<Vec<u8>>, ClientReadError> {
+/// How the body of a client request is delimited. Determined once from the head
+/// so the front and back ends can never disagree on where the body ends, which
+/// is the whole point of rejecting the ambiguous cases up front.
+enum RequestFraming {
+    Length(usize),
+    Chunked,
+}
+
+/// Validate the request head and decide how its body is framed. This is the
+/// anti request-smuggling gate: it rejects any head that two HTTP parsers could
+/// read differently. Rejected: bare-LF line endings, obsolete line folding, a
+/// space before a header colon, both Content-Length and Transfer-Encoding,
+/// duplicate or non-numeric Content-Length, and a Transfer-Encoding that is not
+/// a single `chunked`.
+fn frame_request(head: &[u8]) -> Result<RequestFraming, ClientReadError> {
+    // Every LF inside the head must be part of a CRLF. A bare LF is a classic
+    // CL.TE / request-smuggling vector because some parsers treat it as a line
+    // end and others do not.
+    for i in 0..head.len() {
+        if head[i] == b'\n' && (i == 0 || head[i - 1] != b'\r') {
+            return Err(ClientReadError::Malformed);
+        }
+    }
+    let text = std::str::from_utf8(head).map_err(|_| ClientReadError::Malformed)?;
+    let mut lines = text.split("\r\n");
+    // The request line must exist; its contents are validated by the real parser.
+    if lines.next().is_none() {
+        return Err(ClientReadError::Malformed);
+    }
+    let mut content_length: Option<usize> = None;
+    let mut cl_headers = 0usize;
+    let mut te_present = false;
+    let mut te_chunked = false;
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        // Leading whitespace is obsolete line folding (header continuation),
+        // which parsers disagree on. Reject it.
+        if line.starts_with(' ') || line.starts_with('\t') {
+            return Err(ClientReadError::Malformed);
+        }
+        let Some((name, value)) = line.split_once(':') else {
+            return Err(ClientReadError::Malformed);
+        };
+        // A space before the colon ("Content-Length : 5") is ambiguous; reject.
+        if name != name.trim_end() {
+            return Err(ClientReadError::Malformed);
+        }
+        let name = name.trim().to_ascii_lowercase();
+        let value = value.trim();
+        match name.as_str() {
+            "content-length" => {
+                cl_headers += 1;
+                let n: usize = value.parse().map_err(|_| ClientReadError::Malformed)?;
+                content_length = Some(n);
+            }
+            "transfer-encoding" => {
+                te_present = true;
+                let v = value.to_ascii_lowercase();
+                // Only a single final `chunked` is supported. Anything else
+                // (identity, gzip, "chunked, chunked", a list) is rejected so we
+                // never forward a body whose length we cannot determine.
+                te_chunked = v.trim() == "chunked";
+            }
+            _ => {}
+        }
+    }
+    // CL + TE together is the canonical smuggling setup. Reject outright.
+    if te_present && cl_headers > 0 {
+        return Err(ClientReadError::Malformed);
+    }
+    if te_present {
+        if !te_chunked {
+            return Err(ClientReadError::Malformed);
+        }
+        return Ok(RequestFraming::Chunked);
+    }
+    // Duplicate Content-Length headers are a desync vector even when equal.
+    if cl_headers > 1 {
+        return Err(ClientReadError::Malformed);
+    }
+    Ok(RequestFraming::Length(content_length.unwrap_or(0)))
+}
+
+/// Find the end of the request head. Returns the head length (bytes before the
+/// blank line), the body start offset, and whether the terminator was a proper
+/// CRLFCRLF. A bare LFLF terminator is reported with `false` so the caller can
+/// reject it rather than forward a head a backend might frame differently.
+fn find_header_terminator(buf: &[u8]) -> Option<(usize, usize, bool)> {
+    let crlf = find_subsequence(buf, b"\r\n\r\n");
+    let lf = find_subsequence(buf, b"\n\n");
+    match (crlf, lf) {
+        (Some(c), Some(l)) if c <= l => Some((c, c + 4, true)),
+        (Some(_), Some(l)) => Some((l, l + 2, false)),
+        (Some(c), None) => Some((c, c + 4, true)),
+        (None, Some(l)) => Some((l, l + 2, false)),
+        (None, None) => None,
+    }
+}
+
+/// Determine whether a complete chunked body is present starting at `start`.
+/// Returns `Ok(Some(end))` with the index one past the terminating chunk when
+/// the body is complete, `Ok(None)` when more bytes are needed, and an error on
+/// a malformed chunk or when the body would exceed `max_body`.
+fn chunked_body_end(buf: &[u8], start: usize, max_body: usize) -> Result<Option<usize>, ClientReadError> {
+    let mut pos = start;
+    loop {
+        let line_end = match find_subsequence(&buf[pos..], b"\r\n") {
+            Some(p) => pos + p,
+            None => return Ok(None),
+        };
+        let size_line = &buf[pos..line_end];
+        let hex = std::str::from_utf8(size_line)
+            .map_err(|_| ClientReadError::Malformed)?
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim();
+        let size = usize::from_str_radix(hex, 16).map_err(|_| ClientReadError::Malformed)?;
+        if pos.saturating_sub(start).saturating_add(size) > max_body {
+            return Err(ClientReadError::TooLarge);
+        }
+        if size == 0 {
+            // Last chunk. The body ends at the blank line after any trailers.
+            return match find_subsequence(&buf[line_end..], b"\r\n\r\n") {
+                Some(p) => Ok(Some(line_end + p + 4)),
+                None => Ok(None),
+            };
+        }
+        let data_start = line_end + 2;
+        let next = data_start + size + 2;
+        if buf.len() < next {
+            return Ok(None);
+        }
+        if &buf[data_start + size..data_start + size + 2] != b"\r\n" {
+            return Err(ClientReadError::Malformed);
+        }
+        pos = next;
+    }
+}
+
+/// Read exactly one framed request off the client socket, no overshoot. The head
+/// is read through the blank line, then the body is read per [`frame_request`]:
+/// a Content-Length count of bytes, or a chunked body up to and including its
+/// terminating chunk. Any bytes past the framed request (a pipelined next
+/// request) are truncated away so they are never forwarded upstream, which is
+/// what prevents a front/back parse disagreement. `deadline_ms` is an absolute
+/// time on `clock`; once it passes the read fails with `Timeout`, bounding
+/// slowloris clients that a per-read timeout alone would not. `Ok(None)` means
+/// the client closed without sending anything.
+fn read_client_request(
+    stream: &mut impl Read,
+    limits: &Limits,
+    clock: &dyn Clock,
+    deadline_ms: u64,
+) -> Result<Option<Vec<u8>>, ClientReadError> {
     let mut buf: Vec<u8> = Vec::with_capacity(1024);
     let mut chunk = [0u8; 4096];
-    let mut head_end: Option<usize> = None;
-    let mut content_length: usize = 0;
-    let mut scanned = 0usize;
+    let mut framing: Option<(usize, RequestFraming)> = None;
     loop {
-        if let Some(he) = head_end {
-            if buf.len() >= he + 4 + content_length {
-                return Ok(Some(buf));
+        if let Some((body_start, fr)) = &framing {
+            match fr {
+                RequestFraming::Length(len) => {
+                    let end = body_start + len;
+                    if buf.len() >= end {
+                        buf.truncate(end);
+                        return Ok(Some(buf));
+                    }
+                }
+                RequestFraming::Chunked => {
+                    if let Some(end) = chunked_body_end(&buf, *body_start, limits.body_bytes)? {
+                        buf.truncate(end);
+                        return Ok(Some(buf));
+                    }
+                }
             }
         }
-        let n = stream.read(&mut chunk).map_err(|_| ClientReadError::Io)?;
+        if clock.now_millis() >= deadline_ms {
+            return if buf.is_empty() {
+                Ok(None)
+            } else {
+                Err(ClientReadError::Timeout)
+            };
+        }
+        let n = match stream.read(&mut chunk) {
+            Ok(n) => n,
+            // A socket error after some bytes already arrived is a truncated
+            // request and earns a 400; an error before any bytes is just a dead
+            // connection and stays silent.
+            Err(_) => {
+                return if buf.is_empty() {
+                    Err(ClientReadError::Io)
+                } else {
+                    Err(ClientReadError::Malformed)
+                };
+            }
+        };
         if n == 0 {
             return if buf.is_empty() {
                 Ok(None)
@@ -659,37 +920,28 @@ fn read_client_request(stream: &mut impl Read, limits: &Limits) -> Result<Option
                 Err(ClientReadError::Malformed)
             };
         }
-        if head_end.is_none() && buf.len().saturating_add(n) > limits.head_bytes {
+        if framing.is_none() && buf.len().saturating_add(n) > limits.head_bytes {
             return Err(ClientReadError::TooLarge);
         }
         buf.extend_from_slice(&chunk[..n]);
-        if head_end.is_none() {
-            let from = scanned.saturating_sub(3);
-            if let Some(pos) = find_subsequence(&buf[from..], b"\r\n\r\n") {
-                let he = from + pos;
-                head_end = Some(he);
-                content_length = scan_request_content_length(&buf[..he]).ok_or(ClientReadError::Malformed)?;
-                if content_length > limits.body_bytes {
-                    return Err(ClientReadError::TooLarge);
+        if clock.now_millis() >= deadline_ms {
+            return Err(ClientReadError::Timeout);
+        }
+        if framing.is_none() {
+            if let Some((head_len, body_start, was_crlf)) = find_header_terminator(&buf) {
+                if !was_crlf {
+                    return Err(ClientReadError::Malformed);
                 }
-            } else {
-                scanned = buf.len();
+                let fr = frame_request(&buf[..head_len])?;
+                if let RequestFraming::Length(len) = &fr {
+                    if *len > limits.body_bytes {
+                        return Err(ClientReadError::TooLarge);
+                    }
+                }
+                framing = Some((body_start, fr));
             }
         }
     }
-}
-
-/// The request content length from the head bytes. Absent header means zero.
-/// An unparsable header is None, which the caller treats as malformed.
-fn scan_request_content_length(head: &[u8]) -> Option<usize> {
-    let text = std::str::from_utf8(head).ok()?;
-    for line in text.split('\n') {
-        let line = line.trim_end_matches('\r').to_ascii_lowercase();
-        if let Some(value) = line.strip_prefix("content-length:") {
-            return value.trim().parse::<usize>().ok();
-        }
-    }
-    Some(0)
 }
 
 /// A shared engine reference while an attempt is in flight. Dropping it calls
@@ -719,6 +971,9 @@ pub struct ServeEngine {
     timeouts: TimeoutConfig,
     limits: Limits,
     counters: ProxyCounters,
+    /// Bounds concurrent client connections so accept cannot spawn an unbounded
+    /// number of worker threads.
+    conns: Arc<ConnLimiter>,
     /// Smallest probe interval across pools, the cadence of the health thread.
     probe_interval_ms: u64,
     last_health_run_ms: AtomicU64,
@@ -763,6 +1018,16 @@ impl ServeEngine {
     /// Handle one client connection: read, route, select, exchange, record,
     /// retry, relay. Exactly one of: a verbatim upstream response, a verbatim
     /// last upstream 5xx, a synthesized gateway error, or a silent close.
+    /// Tell a client we are over capacity and close. Kept deliberately cheap: a
+    /// short write timeout so a non-reading client cannot pin the accept loop's
+    /// helper thread, no request read, no upstream work.
+    fn reject_overloaded(&self, mut client: TcpStream) {
+        let _client_guard = CountGuard::new(&self.counters.open_client);
+        let client_io = Duration::from_millis(self.timeouts.client_ms);
+        let _ = client.set_write_timeout(Some(client_io));
+        let _ = client.write_all(&error_response(503, "over capacity"));
+    }
+
     fn handle_client(&self, mut client: TcpStream) {
         let _client_guard = CountGuard::new(&self.counters.open_client);
         let client_io = Duration::from_millis(self.timeouts.client_ms);
@@ -770,13 +1035,14 @@ impl ServeEngine {
         let _ = client.set_write_timeout(Some(client_io));
         let _ = client.set_nodelay(true);
 
-        let raw = match read_client_request(&mut client, &self.limits) {
+        let deadline = self.clock.now_millis().saturating_add(self.timeouts.request_ms);
+        let raw = match read_client_request(&mut client, &self.limits, self.clock.as_ref(), deadline) {
             Ok(Some(raw)) => raw,
             Ok(None) => return,
             Err(e) => {
                 self.counters.bad_requests.fetch_add(1, Ordering::Relaxed);
                 if e.respond() {
-                    let _ = client.write_all(&error_response(400, "malformed request"));
+                    let _ = client.write_all(&error_response(e.status(), "malformed request"));
                 }
                 return;
             }
@@ -791,12 +1057,13 @@ impl ServeEngine {
                 return;
             }
         };
-        self.counters.requests.fetch_add(1, Ordering::Relaxed);
-
         let Some(service) = self.router.route(&req).map(str::to_string) else {
             let _ = client.write_all(&error_response(404, "no route"));
             return;
         };
+        // Count only once the request resolves to a service: an unroutable 404
+        // was never a served request.
+        self.counters.requests.fetch_add(1, Ordering::Relaxed);
         let key = self.sticky_key(&req);
         let max_retries = {
             let mut budget = self.lock_budget();
@@ -884,7 +1151,8 @@ impl ServeEngine {
 
             tried.push(idx);
             attempt_no += 1;
-            let may_retry = attempt_no <= max_retries && self.lock_budget().try_retry();
+            let may_retry =
+                attempt_no <= max_retries && req.method.is_idempotent() && self.lock_budget().try_retry();
             if !may_retry {
                 self.counters.errors_5xx.fetch_add(1, Ordering::Relaxed);
                 if let Some(raw_response) = last_raw {
@@ -991,6 +1259,7 @@ impl ServeProxy {
             budget: Mutex::new(RetryBudget::new(config.retry)),
             sticky_header: config.sticky_header,
             timeouts: config.timeouts,
+            conns: ConnLimiter::new(config.limits.max_connections),
             limits: config.limits,
             counters: ProxyCounters::default(),
             probe_interval_ms,
@@ -1030,8 +1299,23 @@ impl ServeProxy {
             match stream {
                 Ok(client) => {
                     self.engine.counters.accepted.fetch_add(1, Ordering::Relaxed);
-                    let engine = Arc::clone(&self.engine);
-                    thread::spawn(move || engine.handle_client(client));
+                    match self.engine.conns.try_acquire() {
+                        Some(permit) => {
+                            let engine = Arc::clone(&self.engine);
+                            thread::spawn(move || {
+                                let _permit = permit;
+                                engine.handle_client(client);
+                            });
+                        }
+                        None => {
+                            self.engine
+                                .counters
+                                .rejected_overload
+                                .fetch_add(1, Ordering::Relaxed);
+                            let engine = Arc::clone(&self.engine);
+                            thread::spawn(move || engine.reject_overloaded(client));
+                        }
+                    }
                 }
                 Err(e) => {
                     eprintln!("echofront serve: accept error: {e}");
@@ -1086,20 +1370,28 @@ pub fn serve_main(config_path: &str, bind_addr: &str) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::clock::ManualClock;
     use std::io::Cursor;
 
     fn limits() -> Limits {
         Limits {
             head_bytes: 1024,
             body_bytes: 4096,
+            max_connections: 1024,
         }
+    }
+
+    /// Read a request with no deadline pressure (clock at 0, deadline at the
+    /// max), so framing behavior can be tested independently of the timeout.
+    fn read_req(stream: &mut impl Read) -> Result<Option<Vec<u8>>, ClientReadError> {
+        read_client_request(stream, &limits(), &ManualClock::new(0), u64::MAX)
     }
 
     #[test]
     fn read_request_frames_head_and_body() {
         let raw = b"POST /s HTTP/1.1\r\nHost: h\r\nContent-Length: 5\r\n\r\nhello";
         let mut cursor = Cursor::new(raw.as_slice());
-        let out = read_client_request(&mut cursor, &limits()).unwrap().unwrap();
+        let out = read_req(&mut cursor).unwrap().unwrap();
         assert_eq!(out, raw.to_vec());
     }
 
@@ -1107,7 +1399,7 @@ mod tests {
     fn read_request_without_body_completes_at_head() {
         let raw = b"GET / HTTP/1.1\r\nHost: h\r\n\r\n";
         let mut cursor = Cursor::new(raw.as_slice());
-        let out = read_client_request(&mut cursor, &limits()).unwrap().unwrap();
+        let out = read_req(&mut cursor).unwrap().unwrap();
         assert_eq!(out, raw.to_vec());
     }
 
@@ -1126,7 +1418,7 @@ mod tests {
         }
         let raw = b"GET /x HTTP/1.1\r\nHost: h\r\nContent-Length: 3\r\n\r\nabc";
         let mut reader = OneByte(raw);
-        let out = read_client_request(&mut reader, &limits()).unwrap().unwrap();
+        let out = read_req(&mut reader).unwrap().unwrap();
         assert_eq!(out, raw.to_vec());
     }
 
@@ -1134,22 +1426,135 @@ mod tests {
     fn read_request_rejects_malformed_and_oversize() {
         let mut cursor = Cursor::new(b"GET / HTTP/1.1\r\nContent-Length: 10\r\n\r\nshort".as_slice());
         assert!(matches!(
-            read_client_request(&mut cursor, &limits()),
+            read_req(&mut cursor),
             Err(ClientReadError::Malformed)
         ));
         let big = vec![b'a'; 2000];
         let mut cursor = Cursor::new(big);
         assert!(matches!(
-            read_client_request(&mut cursor, &limits()),
+            read_req(&mut cursor),
             Err(ClientReadError::TooLarge)
         ));
         let mut cursor = Cursor::new(b"GET / HTTP/1.1\r\nContent-Length: bogus\r\n\r\n".as_slice());
         assert!(matches!(
-            read_client_request(&mut cursor, &limits()),
+            read_req(&mut cursor),
             Err(ClientReadError::Malformed)
         ));
         let mut cursor = Cursor::new(b"".as_slice());
-        assert_eq!(read_client_request(&mut cursor, &limits()).unwrap(), None);
+        assert_eq!(read_req(&mut cursor).unwrap(), None);
+    }
+
+    #[test]
+    fn read_request_rejects_cl_te_smuggling() {
+        // Both Content-Length and Transfer-Encoding: the canonical CL.TE desync.
+        let raw =
+            b"POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 6\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n";
+        let mut c = Cursor::new(raw.as_slice());
+        assert!(matches!(read_req(&mut c), Err(ClientReadError::Malformed)));
+    }
+
+    #[test]
+    fn read_request_rejects_duplicate_content_length() {
+        let raw = b"POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\nhello";
+        let mut c = Cursor::new(raw.as_slice());
+        assert!(matches!(read_req(&mut c), Err(ClientReadError::Malformed)));
+    }
+
+    #[test]
+    fn read_request_rejects_bare_lf_in_head() {
+        // The request line ends in a bare LF; some parsers accept it, so reject.
+        let raw = b"POST / HTTP/1.1\nContent-Length: 0\r\n\r\n";
+        let mut c = Cursor::new(raw.as_slice());
+        assert!(matches!(read_req(&mut c), Err(ClientReadError::Malformed)));
+    }
+
+    #[test]
+    fn read_request_rejects_space_before_colon() {
+        let raw = b"POST / HTTP/1.1\r\nContent-Length : 0\r\n\r\n";
+        let mut c = Cursor::new(raw.as_slice());
+        assert!(matches!(read_req(&mut c), Err(ClientReadError::Malformed)));
+    }
+
+    #[test]
+    fn read_request_rejects_non_chunked_transfer_encoding() {
+        let raw = b"POST / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: gzip\r\n\r\n";
+        let mut c = Cursor::new(raw.as_slice());
+        assert!(matches!(read_req(&mut c), Err(ClientReadError::Malformed)));
+    }
+
+    #[test]
+    fn read_request_frames_chunked_body_exactly() {
+        let raw =
+            b"POST /s HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n";
+        let mut cursor = Cursor::new(raw.as_slice());
+        let out = read_req(&mut cursor).unwrap().unwrap();
+        assert_eq!(out, raw.to_vec());
+    }
+
+    #[test]
+    fn read_request_truncates_length_overshoot() {
+        // A pipelined second request after the body must not be forwarded.
+        let raw = b"POST /s HTTP/1.1\r\nHost: h\r\nContent-Length: 5\r\n\r\nhelloGET /next HTTP/1.1\r\n\r\n";
+        let want = b"POST /s HTTP/1.1\r\nHost: h\r\nContent-Length: 5\r\n\r\nhello";
+        let mut cursor = Cursor::new(raw.as_slice());
+        let out = read_req(&mut cursor).unwrap().unwrap();
+        assert_eq!(out, want.to_vec());
+    }
+
+    #[test]
+    fn read_request_truncates_chunked_overshoot() {
+        let raw = b"POST /s HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\nGET /next HTTP/1.1\r\n\r\n";
+        let want =
+            b"POST /s HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n";
+        let mut cursor = Cursor::new(raw.as_slice());
+        let out = read_req(&mut cursor).unwrap().unwrap();
+        assert_eq!(out, want.to_vec());
+    }
+
+    #[test]
+    fn read_request_whole_request_deadline_fires() {
+        // A client that dribbles bytes, advancing the clock each read, is cut
+        // off by the whole-request deadline even though no single read stalls.
+        struct SlowDrip<'a> {
+            data: &'a [u8],
+            clock: &'a ManualClock,
+            step: u64,
+        }
+        impl Read for SlowDrip<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.clock.advance(self.step);
+                if self.data.is_empty() || buf.is_empty() {
+                    return Ok(0);
+                }
+                buf[0] = self.data[0];
+                self.data = &self.data[1..];
+                Ok(1)
+            }
+        }
+        let clock = ManualClock::new(0);
+        let raw = b"GET / HTTP/1.1\r\nHost: h\r\n\r\n";
+        let mut reader = SlowDrip {
+            data: raw,
+            clock: &clock,
+            step: 10,
+        };
+        let out = read_client_request(&mut reader, &limits(), &clock, 25);
+        assert!(matches!(out, Err(ClientReadError::Timeout)));
+    }
+
+    #[test]
+    fn conn_limiter_bounds_rejects_and_releases() {
+        let lim = ConnLimiter::new(2);
+        let p1 = lim.try_acquire().expect("first permit");
+        let _p2 = lim.try_acquire().expect("second permit");
+        assert_eq!(lim.in_use(), 2);
+        // At the cap: the next acquire is rejected (backpressure).
+        assert!(lim.try_acquire().is_none());
+        drop(p1);
+        assert_eq!(lim.in_use(), 1);
+        // A freed permit can be re-acquired.
+        let _p3 = lim.try_acquire().expect("reacquire after release");
+        assert_eq!(lim.in_use(), 2);
     }
 
     const CONF: &str = "

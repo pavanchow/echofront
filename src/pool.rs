@@ -76,7 +76,7 @@ pub struct Backend {
     // network exchange without holding the pool lock, and feed outcomes back
     // through the record methods. The deterministic engine keeps using
     // scripted mocks unchanged.
-    upstream: Arc<dyn Upstream + Send>,
+    upstream: Arc<dyn Upstream + Send + Sync>,
     pub in_flight: u32,
     healthy: bool,
     probe_failures: u32,
@@ -101,7 +101,7 @@ impl Backend {
     pub fn new(
         name: impl Into<String>,
         weight: u32,
-        upstream: impl Upstream + Send + 'static,
+        upstream: impl Upstream + Send + Sync + 'static,
         health: &HealthConfig,
         breaker_cfg: BreakerConfig,
     ) -> Self {
@@ -457,7 +457,7 @@ impl Pool {
     /// the network exchange without holding the pool lock, so concurrent
     /// requests keep `in_flight` meaningful for the least connections strategy
     /// and the half open trial cap.
-    pub fn upstream_handle(&self, idx: usize) -> Arc<dyn Upstream + Send> {
+    pub fn upstream_handle(&self, idx: usize) -> Arc<dyn Upstream + Send + Sync> {
         Arc::clone(&self.backends[idx].upstream)
     }
 
